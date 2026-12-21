@@ -12,6 +12,18 @@ drop any `-clickhouse.partition-count` flag. The setting no longer exists and
 Pyroscope rejects unknown config fields, so the new image will not start while
 either is present.
 
+The docker-compose commands below run from `tools/clickhouse-object-store/`
+and pick the stack through `COMPOSE_FILE`, which `docker compose` reads from
+the environment. Set it once for the stack you run, so every stop/start hits
+the same Pyroscope:
+
+```bash
+# default stack
+export COMPOSE_FILE=docker-compose.yml PROJECT=clickhouse-object-store
+# standalone stack
+export COMPOSE_FILE=docker-compose.standalone.yml PROJECT=pyroscope-clickhouse
+```
+
 Two options:
 
 ## Option 1: reset (simplest, loses profiling history)
@@ -25,15 +37,11 @@ DROP TABLE IF EXISTS <db>.pyroscope_objects;
 
 Also wipe the metastore state (it references the deleted blocks), then restart
 Pyroscope with `auto_create_tables: true`. In the docker-compose deployment
-(from `tools/clickhouse-object-store/`; the volume is prefixed with the Compose
-project name):
+(the volume is prefixed with the Compose project name):
 
 ```bash
-# default stack (docker-compose.yml, project `clickhouse-object-store`)
-docker compose -f docker-compose.yml down pyroscope
-docker volume rm clickhouse-object-store_pyroscope-metastore-data
-# standalone stack instead: use -f docker-compose.standalone.yml and
-# pyroscope-clickhouse_pyroscope-metastore-data
+docker compose down pyroscope
+docker volume rm "${PROJECT}_pyroscope-metastore-data"
 # run the DROP TABLE statements above, then:
 docker compose up -d pyroscope
 ```
@@ -46,7 +54,7 @@ objects table name, so the copy has to finish with the original names.
 1. **Stop Pyroscope** (stops writers and the cleaner):
 
    ```bash
-   docker compose -f docker-compose.yml stop pyroscope
+   docker compose stop pyroscope
    ```
 
 2. **Create the new tables** (unpartitioned; adjust `<db>` and table names to
@@ -83,11 +91,21 @@ objects table name, so the copy has to finish with the original names.
    ```
 
 3. **Copy the visible rows** (lightweight-deleted rows are skipped
-   automatically):
+   automatically). Name the columns: `SELECT *` maps by position, and an
+   existing table whose physical column order differs (schema validation only
+   matches by name) would silently swap same-typed values such as
+   `chunk_count` and `chunk_size`:
 
    ```sql
-   INSERT INTO <db>.objects_new SELECT * FROM <db>.pyroscope_objects;
-   INSERT INTO <db>.chunks_new  SELECT * FROM <db>.pyroscope_object_chunks;
+   INSERT INTO <db>.objects_new
+       (object_key, generation, object_size, chunk_count, chunk_size, state, version, lease_expires_at, event_at)
+   SELECT object_key, generation, object_size, chunk_count, chunk_size, state, version, lease_expires_at, event_at
+   FROM <db>.pyroscope_objects;
+
+   INSERT INTO <db>.chunks_new
+       (object_key, generation, chunk_index, data, created_at)
+   SELECT object_key, generation, chunk_index, data, created_at
+   FROM <db>.pyroscope_object_chunks;
    ```
 
    `INSERT ... SELECT` is not atomic and non-replicated MergeTree does not
@@ -172,14 +190,14 @@ objects table name, so the copy has to finish with the original names.
    SELECT count()
    FROM
    (
-       SELECT object_key, argMax(tuple(generation, version, state), tuple(version, generation)) AS m
+       SELECT object_key, argMax(tuple(generation, object_size, chunk_count, chunk_size, state, version, lease_expires_at, event_at), tuple(version, generation)) AS m
        FROM <db>.pyroscope_objects
        WHERE state IN ('committed', 'deleted')
        GROUP BY object_key
    ) AS n
    FULL OUTER JOIN
    (
-       SELECT object_key, argMax(tuple(generation, version, state), tuple(version, generation)) AS m
+       SELECT object_key, argMax(tuple(generation, object_size, chunk_count, chunk_size, state, version, lease_expires_at, event_at), tuple(version, generation)) AS m
        FROM <db>.objects_old
        WHERE state IN ('committed', 'deleted')
        GROUP BY object_key
@@ -191,7 +209,7 @@ objects table name, so the copy has to finish with the original names.
    works, then drop the old tables:
 
    ```bash
-   docker compose -f docker-compose.yml up -d pyroscope
+   docker compose up -d pyroscope
    ```
 
    ```sql
