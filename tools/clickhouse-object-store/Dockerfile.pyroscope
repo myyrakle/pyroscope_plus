@@ -1,4 +1,4 @@
-FROM node:24@sha256:bb20cf73b3ad7212834ec48e2174cdcb5775f6550510a5336b842ae32741ce6c AS frontend
+FROM --platform=$BUILDPLATFORM node:24@sha256:bb20cf73b3ad7212834ec48e2174cdcb5775f6550510a5336b842ae32741ce6c AS frontend
 
 WORKDIR /pyroscope/ui
 COPY ui/package.json ui/yarn.lock ui/.yarnrc.yml ui/.npmrc ./
@@ -9,7 +9,7 @@ COPY ui/src ./src
 COPY ui/public ./public
 RUN yarn build
 
-FROM golang:1.25.12@sha256:d2e20dc1b35aefd666909163e4ace41efb521359aa2ce31fff59d86837050f6f AS builder
+FROM --platform=$BUILDPLATFORM golang:1.25.12@sha256:d2e20dc1b35aefd666909163e4ace41efb521359aa2ce31fff59d86837050f6f AS builder
 
 WORKDIR /pyroscope
 COPY go.work go.work.sum go.mod go.sum ./
@@ -21,11 +21,14 @@ RUN go mod download && \
 COPY . .
 RUN rm -rf ./ui/dist
 COPY --from=frontend /pyroscope/ui/dist ./ui/dist
+ARG TARGETOS
+ARG TARGETARCH
 RUN mkdir -p /out && \
+    export GOOS=$TARGETOS GOARCH=$TARGETARCH && \
     CGO_ENABLED=0 go build -tags=embedassets -o /out/pyroscope ./cmd/pyroscope && \
     CGO_ENABLED=0 go build -tags=embedassets -o /out/profilecli ./cmd/profilecli
 
-FROM gcr.io/distroless/static:debug@sha256:7dc183cc0aea6abd9d105135e49d37b7474a79391ebea7eb55557cd4486d2225 AS debug
+FROM --platform=$BUILDPLATFORM gcr.io/distroless/static:debug@sha256:7dc183cc0aea6abd9d105135e49d37b7474a79391ebea7eb55557cd4486d2225 AS debug
 
 SHELL [ "/busybox/sh", "-c" ]
 
