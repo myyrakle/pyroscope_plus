@@ -48,9 +48,10 @@ storage:
 The backend creates the manifest table, chunk table, latest-state aggregate
 table, and latest-state materialized view when `auto_create_tables` is enabled.
 For production, bootstrap and verify the schema first, then disable automatic
-creation during normal service startup. `partition_count` is fixed at 64; changing
-it or upgrading a legacy ClickHouse object-store schema requires recreating all
-four objects.
+creation during normal service startup. New tables are created unpartitioned;
+tables created with the earlier 64-way `cityHash64(object_key) % 64` partition key
+are still accepted. To move them to the unpartitioned layout, see
+`tools/clickhouse-object-store/migrate-drop-partitioning.md`.
 
 Latest-object reads use `argMaxMerge` over append-only aggregate states, so they
 do not depend on background `MergeTree` merge completion and do not require

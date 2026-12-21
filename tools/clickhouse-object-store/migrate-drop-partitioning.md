@@ -6,6 +6,12 @@ schema validation accepts both — so migrating is optional. Migrate when you
 want the ~64x lower part counts (and correspondingly cheaper mutations and
 merges) on an existing deployment.
 
+**Before upgrading the image, whether or not you migrate:** remove
+`partition_count` from the `clickhouse` storage block of your YAML config and
+drop any `-clickhouse.partition-count` flag. The setting no longer exists and
+Pyroscope rejects unknown config fields, so the new image will not start while
+either is present.
+
 Two options:
 
 ## Option 1: reset (simplest, loses profiling history)
@@ -18,11 +24,16 @@ DROP TABLE IF EXISTS <db>.pyroscope_objects;
 ```
 
 Also wipe the metastore state (it references the deleted blocks), then restart
-Pyroscope with `auto_create_tables: true`. In the docker-compose deployment:
+Pyroscope with `auto_create_tables: true`. In the docker-compose deployment
+(from `tools/clickhouse-object-store/`; the volume is prefixed with the Compose
+project name):
 
 ```bash
-docker compose down pyroscope
-docker volume rm pyroscope-clickhouse_pyroscope-metastore-data
+# default stack (docker-compose.yml, project `clickhouse-object-store`)
+docker compose -f docker-compose.yml down pyroscope
+docker volume rm clickhouse-object-store_pyroscope-metastore-data
+# standalone stack instead: use -f docker-compose.standalone.yml and
+# pyroscope-clickhouse_pyroscope-metastore-data
 # run the DROP TABLE statements above, then:
 docker compose up -d pyroscope
 ```
@@ -35,7 +46,7 @@ objects table name, so the copy has to finish with the original names.
 1. **Stop Pyroscope** (stops writers and the cleaner):
 
    ```bash
-   docker compose stop pyroscope
+   docker compose -f docker-compose.yml stop pyroscope
    ```
 
 2. **Create the new tables** (unpartitioned; adjust `<db>` and table names to
@@ -77,6 +88,24 @@ objects table name, so the copy has to finish with the original names.
    ```sql
    INSERT INTO <db>.objects_new SELECT * FROM <db>.pyroscope_objects;
    INSERT INTO <db>.chunks_new  SELECT * FROM <db>.pyroscope_object_chunks;
+   ```
+
+   `INSERT ... SELECT` is not atomic and non-replicated MergeTree does not
+   deduplicate retried inserts, so a failed copy can leave partial data that a
+   plain re-run would duplicate (duplicate chunks make the object unreadable).
+   If either insert fails, empty both targets and start this step over:
+
+   ```sql
+   TRUNCATE TABLE <db>.objects_new;
+   TRUNCATE TABLE <db>.chunks_new;
+   ```
+
+   Before moving on, check that the row counts match (Pyroscope is still
+   stopped, so the source tables are not changing):
+
+   ```sql
+   SELECT (SELECT count() FROM <db>.pyroscope_objects)       = (SELECT count() FROM <db>.objects_new) AS objects_ok,
+          (SELECT count() FROM <db>.pyroscope_object_chunks) = (SELECT count() FROM <db>.chunks_new)  AS chunks_ok;
    ```
 
 4. **Swap names and drop the old aggregate objects** (the `_latest` table and
@@ -128,17 +157,44 @@ objects table name, so the copy has to finish with the original names.
    GROUP BY object_key;
    ```
 
-6. **Start Pyroscope and verify, then drop the old tables:**
+6. **Verify the copy while Pyroscope is still stopped** — once it starts,
+   new uploads and the cleaner change the new tables, so the old and new
+   tables are no longer comparable:
+
+   ```sql
+   -- both pairs must match
+   SELECT count() FROM <db>.pyroscope_objects;
+   SELECT count() FROM <db>.objects_old;
+   SELECT count() FROM <db>.pyroscope_object_chunks;
+   SELECT count() FROM <db>.chunks_old;
+
+   -- every key must resolve to the same latest manifest in old and new; expect 0
+   SELECT count()
+   FROM
+   (
+       SELECT object_key, argMax(tuple(generation, version, state), tuple(version, generation)) AS m
+       FROM <db>.pyroscope_objects
+       WHERE state IN ('committed', 'deleted')
+       GROUP BY object_key
+   ) AS n
+   FULL OUTER JOIN
+   (
+       SELECT object_key, argMax(tuple(generation, version, state), tuple(version, generation)) AS m
+       FROM <db>.objects_old
+       WHERE state IN ('committed', 'deleted')
+       GROUP BY object_key
+   ) AS o USING (object_key)
+   WHERE n.m != o.m;
+   ```
+
+7. **Start Pyroscope**, check that profiles still query and new ingestion
+   works, then drop the old tables:
 
    ```bash
-   docker compose up -d pyroscope
+   docker compose -f docker-compose.yml up -d pyroscope
    ```
 
    ```sql
-   -- both should return the same manifest for a sample of keys
-   SELECT count() FROM <db>.pyroscope_objects;
-   SELECT count() FROM <db>.objects_old;
-
    DROP TABLE <db>.objects_old;
    DROP TABLE <db>.chunks_old;
    ```
