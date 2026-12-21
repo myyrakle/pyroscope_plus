@@ -7,20 +7,25 @@ want the ~64x lower part counts (and correspondingly cheaper mutations and
 merges) on an existing deployment.
 
 **Before upgrading the image, whether or not you migrate:** remove
-`partition_count` from the `clickhouse` storage block of your YAML config and
-drop any `-clickhouse.partition-count` flag. The setting no longer exists and
+`storage.clickhouse.partition_count` from your YAML config and drop any
+`-storage.clickhouse.partition-count` flag. The setting no longer exists and
 Pyroscope rejects unknown config fields, so the new image will not start while
 either is present.
 
 The docker-compose commands below run from `tools/clickhouse-object-store/`
 and pick the stack through `COMPOSE_FILE`, which `docker compose` reads from
-the environment. Set it once for the stack you run, so every stop/start hits
-the same Pyroscope:
+the environment. Run **only one** of the following, for the stack you use, so
+every stop/start hits the same Pyroscope.
+
+Default stack:
 
 ```bash
-# default stack
 export COMPOSE_FILE=docker-compose.yml PROJECT=clickhouse-object-store
-# standalone stack
+```
+
+Standalone stack:
+
+```bash
 export COMPOSE_FILE=docker-compose.standalone.yml PROJECT=pyroscope-clickhouse
 ```
 
@@ -51,11 +56,16 @@ docker compose up -d pyroscope
 The `_latest` aggregate table and materialized view names are derived from the
 objects table name, so the copy has to finish with the original names.
 
-1. **Stop Pyroscope** (stops writers and the cleaner):
+1. **Stop every Pyroscope process that uses these tables** — all writers and
+   the cleaner. Any row written after the copy and before the rename is lost
+   with the old table. In the docker-compose stack there is a single process:
 
    ```bash
    docker compose stop pyroscope
    ```
+
+   In a distributed deployment (e.g. Kubernetes), scale every component that
+   is configured with this ClickHouse storage to zero instead.
 
 2. **Create the new tables** (unpartitioned; adjust `<db>` and table names to
    your config):
@@ -202,7 +212,8 @@ objects table name, so the copy has to finish with the original names.
        WHERE state IN ('committed', 'deleted')
        GROUP BY object_key
    ) AS o USING (object_key)
-   WHERE n.m != o.m;
+   WHERE n.m != o.m
+   SETTINGS join_use_nulls = 0; -- a key missing on one side must compare unequal, not NULL
    ```
 
 7. **Start Pyroscope**, check that profiles still query and new ingestion
